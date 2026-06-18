@@ -1,0 +1,1286 @@
+import React, { useState, useEffect, useRef } from "react";
+import { 
+  BookOpen, 
+  Clock, 
+  Plus, 
+  Trash2, 
+  CheckCircle, 
+  AlertTriangle, 
+  Check, 
+  RotateCcw, 
+  Play, 
+  Pause, 
+  Award,
+  BookMarked,
+  Sparkles,
+  HelpCircle,
+  X,
+  Share,
+  Smartphone,
+  CloudLightning,
+  Cloud,
+  Key,
+  RefreshCw,
+  Copy
+} from "lucide-react";
+
+// Firebase モジュールのインポート
+import { initializeApp } from "firebase/app";
+import { getAuth, signInAnonymously, onAuthStateChanged, signInWithCustomToken } from "firebase/auth";
+import { getFirestore, doc, setDoc, onSnapshot, getDoc } from "firebase/firestore";
+
+// グローバル環境からFirebaseの設定とアプリIDを取得
+const firebaseConfig = JSON.parse(__firebase_config);
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'forgetting-curve-app';
+
+// デフォルトデータ（初回起動用）
+const DEFAULT_SUBJECTS = [
+  {
+    id: "1",
+    title: "英単語 50語 (Lesson 3)",
+    subject: "英語",
+    repetitions: 0,
+    interval: 1, // 日数
+    easeFactor: 2.5,
+    lastReviewed: null,
+    nextReviewDate: new Date().toISOString(), // 今日
+  },
+  {
+    id: "2",
+    title: "二次関数の最大・最小",
+    subject: "数学",
+    repetitions: 1,
+    interval: 2,
+    easeFactor: 2.4,
+    lastReviewed: new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString(),
+    nextReviewDate: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(), // 明日
+  },
+  {
+    id: "3",
+    title: "等加速度直線運動の3公式",
+    subject: "物理",
+    repetitions: 3,
+    interval: 7,
+    easeFactor: 2.6,
+    lastReviewed: new Date(Date.now() - 4 * 24 * 60 * 60 * 1000).toISOString(),
+    nextReviewDate: new Date(Date.now() + 3 * 24 * 60 * 60 * 1000).toISOString(), // 3日後
+  }
+];
+
+// データの整合性をチェック・修復するバリデーション関数
+const validateAndCleanItems = (loadedItems) => {
+  if (!Array.isArray(loadedItems)) return DEFAULT_SUBJECTS;
+  return loadedItems.map(item => {
+    if (!item || typeof item !== 'object') return null;
+    return {
+      id: String(item.id || Date.now() + Math.random()),
+      title: typeof item.title === 'string' ? item.title : '無題の学習',
+      subject: typeof item.subject === 'string' ? item.subject : 'その他',
+      repetitions: typeof item.repetitions === 'number' ? item.repetitions : 0,
+      interval: typeof item.interval === 'number' ? item.interval : 1,
+      easeFactor: typeof item.easeFactor === 'number' ? item.easeFactor : 2.5,
+      lastReviewed: typeof item.lastReviewed === 'string' ? item.lastReviewed : null,
+      nextReviewDate: typeof item.nextReviewDate === 'string' ? item.nextReviewDate : new Date().toISOString()
+    };
+  }).filter(Boolean);
+};
+
+// 読み間違いを防ぐランダム6桁の同期コードを生成する関数 (I, O, 0, 1 は除外)
+const generateSyncCode = () => {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let code = '';
+  for (let i = 0; i < 6; i++) {
+    code += chars.charAt(Math.floor(Math.random() * chars.length));
+  }
+  return code;
+};
+
+// Cookieの読み書きを行うヘルパー関数
+const setCookie = (name, value, days) => {
+  const expires = new Date();
+  expires.setTime(expires.getTime() + days * 24 * 60 * 60 * 1000);
+  document.cookie = `${name}=${value};expires=${expires.toUTCString()};path=/;SameSite=Lax`;
+};
+
+export default function App() {
+  // --- 認証 & クラウドステート (RULE 3) ---
+  const [user, setUser] = useState(null);
+  const [isSyncing, setIsSyncing] = useState(true);
+
+  // --- 同期コード管理 ---
+  const [syncCode, setSyncCode] = useState(() => {
+    const saved = localStorage.getItem("forgetting_curve_sync_code");
+    if (saved && saved.length === 6) return saved;
+    const newCode = generateSyncCode();
+    localStorage.setItem("forgetting_curve_sync_code", newCode);
+    return newCode;
+  });
+  
+  const [showSyncModal, setShowSyncModal] = useState(false);
+  const [inputSyncCode, setInputSyncCode] = useState("");
+  const [syncError, setSyncError] = useState("");
+
+  // --- 状態管理 (State) ---
+  const [items, setItems] = useState(() => {
+    try {
+      const saved = localStorage.getItem("forgetting_curve_items_local");
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        return validateAndCleanItems(parsed);
+      }
+    } catch (e) {
+      console.error("ローカル読み込みエラー", e);
+    }
+    return DEFAULT_SUBJECTS;
+  });
+
+  const [title, setTitle] = useState("");
+  const [subject, setSubject] = useState("英語");
+  const [customSubject, setCustomSubject] = useState("");
+  const [activeTab, setActiveTab] = useState("today"); // 'today' | 'all' | 'stable'
+  
+  // タイマー用のステート
+  const [workDuration, setWorkDuration] = useState(() => {
+    const saved = localStorage.getItem("forgetting_curve_work_dur");
+    return saved ? parseInt(saved, 10) : 25;
+  });
+  const [breakDuration, setBreakDuration] = useState(() => {
+    const saved = localStorage.getItem("forgetting_curve_break_dur");
+    return saved ? parseInt(saved, 10) : 5;
+  });
+  const [timerMinutes, setTimerMinutes] = useState(25);
+  const [timerSeconds, setTimerSeconds] = useState(0);
+  const [isTimerRunning, setIsTimerRunning] = useState(false);
+  const [timerMode, setTimerMode] = useState("work"); // 'work' | 'break'
+  const [completedPomodoros, setCompletedPomodoros] = useState(() => {
+    const saved = localStorage.getItem("forgetting_curve_pomo_count");
+    return saved ? parseInt(saved, 10) : 0;
+  });
+
+  // カスタムアラート通知
+  const [notification, setNotification] = useState(null);
+
+  // カスタム削除確認用ステート
+  const [deleteTargetId, setDeleteTargetId] = useState(null);
+
+  // スマホインストールガイドの表示状態
+  const [showInstallGuide, setShowInstallGuide] = useState(() => {
+    const saved = localStorage.getItem("forgetting_curve_hide_guide");
+    return saved !== "true";
+  });
+
+  // ガイドモーダル
+  const [showGuide, setShowGuide] = useState(false);
+
+  // 1ミリ秒の遅延もなく現在のデータを参照できるようにするための参照
+  const stateRef = useRef({ items, workDuration, breakDuration, completedPomodoros, syncCode });
+  stateRef.current = { items, workDuration, breakDuration, completedPomodoros, syncCode };
+
+  // --- 1. Firebase 認証フローの最優先確立 (RULE 3) ---
+  useEffect(() => {
+    const initAuth = async () => {
+      try {
+        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+          await signInWithCustomToken(auth, __initial_auth_token);
+        } else {
+          await signInAnonymously(auth);
+        }
+      } catch (e) {
+        console.error("Firebase 認証エラー:", e);
+      }
+    };
+    initAuth();
+    const unsubscribe = onAuthStateChanged(auth, (u) => {
+      setUser(u);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  // --- 2. バックグラウンドセーブの完全強化 (二重保存・認証ガード付き) ---
+  const performDoubleSave = async (currentItems, workDur = workDuration, breakDur = breakDuration, pomo = completedPomodoros, activeSyncCode = syncCode) => {
+    const validatedItems = validateAndCleanItems(currentItems);
+    
+    // a. ローカルデバイス上に最速保存 (ネットやログイン状態が不安定でも瞬時に保護)
+    localStorage.setItem("forgetting_curve_items_local", JSON.stringify(validatedItems));
+    localStorage.setItem("forgetting_curve_work_dur", String(workDur));
+    localStorage.setItem("forgetting_curve_break_dur", String(breakDur));
+    localStorage.setItem("forgetting_curve_pomo_count", String(pomo));
+    localStorage.setItem("forgetting_curve_sync_code", activeSyncCode);
+
+    setCookie("forgetting_curve_work_dur", String(workDur), 30);
+    setCookie("forgetting_curve_break_dur", String(breakDur), 30);
+    setCookie("forgetting_curve_pomo_count", String(pomo), 30);
+
+    // b. クラウドへのセーブ (ログイン完了のガードを厳格に適用 - RULE 3)
+    if (!user) {
+      console.warn("未ログイン状態のためクラウド同期を一時保留します");
+      return;
+    }
+
+    try {
+      setIsSyncing(true);
+      const dataDocRef = doc(db, 'artifacts', appId, 'public', 'data', 'userStates', activeSyncCode);
+      await setDoc(dataDocRef, {
+        items: validatedItems,
+        workDuration: Number(workDur) || 25,
+        breakDuration: Number(breakDur) || 5,
+        completedPomodoros: Number(pomo) || 0,
+        syncCode: activeSyncCode,
+        lastUpdated: new Date().toISOString()
+      }, { merge: true });
+      setIsSyncing(false);
+    } catch (e) {
+      console.error("データのクラウド保存エラー:", e);
+      setIsSyncing(false);
+    }
+  };
+
+  // --- 3. 認証完了後にクラウド監視を起動 (RULE 1, RULE 3に厳格準拠) ---
+  useEffect(() => {
+    if (!user) return; // 認証されるまでFirestoreのクエリは絶対に走らせない (RULE 3)
+
+    // RULE 1に完全に一致した偶数セグメントの厳密なドキュメントパス
+    const dataDocRef = doc(db, 'artifacts', appId, 'public', 'data', 'userStates', syncCode);
+
+    setIsSyncing(true);
+    const unsubscribe = onSnapshot(dataDocRef, (docSnap) => {
+      if (docSnap.exists()) {
+        const cloudData = docSnap.data();
+        
+        // クラウド上の正しいデータでアプリの状態を完全復元
+        if (Array.isArray(cloudData.items)) {
+          const validated = validateAndCleanItems(cloudData.items);
+          setItems(validated);
+          localStorage.setItem("forgetting_curve_items_local", JSON.stringify(validated));
+        }
+        if (cloudData.workDuration !== undefined) {
+          setWorkDuration(cloudData.workDuration);
+          localStorage.setItem("forgetting_curve_work_dur", String(cloudData.workDuration));
+        }
+        if (cloudData.breakDuration !== undefined) {
+          setBreakDuration(cloudData.breakDuration);
+          localStorage.setItem("forgetting_curve_break_dur", String(cloudData.breakDuration));
+        }
+        if (cloudData.completedPomodoros !== undefined) {
+          setCompletedPomodoros(cloudData.completedPomodoros);
+          localStorage.setItem("forgetting_curve_pomo_count", String(cloudData.completedPomodoros));
+        }
+      } else {
+        // クラウドにデータが存在しない場合（初回など）、現在のローカル状態でクラウド用ファイルを作成
+        const localItems = localStorage.getItem("forgetting_curve_items_local");
+        const initialItems = localItems ? validateAndCleanItems(JSON.parse(localItems)) : DEFAULT_SUBJECTS;
+        
+        setDoc(dataDocRef, {
+          items: initialItems,
+          workDuration: workDuration,
+          breakDuration: breakDuration,
+          completedPomodoros: completedPomodoros,
+          syncCode: syncCode,
+          lastUpdated: new Date().toISOString()
+        });
+      }
+      setIsSyncing(false);
+    }, (error) => {
+      console.error("Firestore onSnapshot 接続エラー:", error);
+      setIsSyncing(false);
+    });
+
+    return () => unsubscribe();
+  }, [user, syncCode]);
+
+  // アプリが落とされる直前の最終保護
+  useEffect(() => {
+    const handleExit = () => {
+      const current = stateRef.current;
+      performDoubleSave(current.items, current.workDuration, current.breakDuration, current.completedPomodoros, current.syncCode);
+    };
+
+    window.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") handleExit();
+    });
+    window.addEventListener("pagehide", handleExit);
+    window.addEventListener("beforeunload", handleExit);
+
+    return () => {
+      window.removeEventListener("visibilitychange", handleExit);
+      window.removeEventListener("pagehide", handleExit);
+      window.removeEventListener("beforeunload", handleExit);
+    };
+  }, []);
+
+  // 設定時間が変更されたらタイマーに反映
+  useEffect(() => {
+    if (!isTimerRunning) {
+      const minutes = timerMode === "work" 
+        ? (Number(workDuration) || 25) 
+        : (Number(breakDuration) || 5);
+      setTimerMinutes(minutes);
+      setTimerSeconds(0);
+    }
+  }, [workDuration, breakDuration, timerMode, isTimerRunning]);
+
+  // --- ポモドーロタイマーロジック ---
+  useEffect(() => {
+    let intervalId = null;
+    if (isTimerRunning) {
+      intervalId = setInterval(() => {
+        if (timerSeconds > 0) {
+          setTimerSeconds(timerSeconds - 1);
+        } else if (timerSeconds === 0) {
+          if (timerMinutes === 0) {
+            // タイマー終了のカスタム通知
+            if (timerMode === "work") {
+              const newPomo = completedPomodoros + 1;
+              setCompletedPomodoros(newPomo);
+              performDoubleSave(items, workDuration, breakDuration, newPomo); // クラウドとローカルに同期
+
+              setTimerMode("break");
+              setTimerMinutes(Number(breakDuration) || 5);
+              showNotification("🎉 素晴らしい！集中タイム終了です。5分間の休憩に入りましょう！");
+            } else {
+              setTimerMode("work");
+              setTimerMinutes(Number(workDuration) || 25);
+              showNotification("⏰ 休憩終了！次の集中セッションを始めましょう！");
+            }
+            setIsTimerRunning(false);
+          } else {
+            setTimerMinutes(timerMinutes - 1);
+            setTimerSeconds(59);
+          }
+        }
+      }, 1000);
+    }
+    return () => clearInterval(intervalId);
+  }, [isTimerRunning, timerSeconds, timerMinutes, timerMode, workDuration, breakDuration, completedPomodoros, items]);
+
+  const toggleTimer = () => setIsTimerRunning(!isTimerRunning);
+  const resetTimer = () => {
+    setIsTimerRunning(false);
+    setTimerMode("work");
+    setTimerMinutes(Number(workDuration) || 25);
+    setTimerSeconds(0);
+  };
+
+  // 通知表示用の関数
+  const showNotification = (msg) => {
+    setNotification(msg);
+    setTimeout(() => {
+      setNotification(null);
+    }, 6000); // 6秒後に自動で消える
+  };
+
+  // アプリガイドを閉じる関数
+  const dismissInstallGuide = () => {
+    setShowInstallGuide(false);
+    localStorage.setItem("forgetting_curve_hide_guide", "true");
+  };
+
+  // --- 同期コードの手動インポート・復元処理 (認証ガード付き - RULE 3) ---
+  const handleImportSyncCode = async (e) => {
+    e.preventDefault();
+    setSyncError("");
+    const targetCode = inputSyncCode.trim().toUpperCase();
+    
+    if (targetCode.length !== 6) {
+      setSyncError("同期コードは6桁の英数字です。");
+      return;
+    }
+
+    if (!user) {
+      setSyncError("接続を準備しています。数秒後にやり直してください。");
+      return;
+    }
+
+    try {
+      setIsSyncing(true);
+      const dataDocRef = doc(db, 'artifacts', appId, 'public', 'data', 'userStates', targetCode);
+      const docSnap = await getDoc(dataDocRef);
+
+      if (docSnap.exists()) {
+        const cloudData = docSnap.data();
+        
+        // データの復元
+        if (Array.isArray(cloudData.items)) {
+          setItems(validateAndCleanItems(cloudData.items));
+        }
+        if (cloudData.workDuration !== undefined) setWorkDuration(cloudData.workDuration);
+        if (cloudData.breakDuration !== undefined) setBreakDuration(cloudData.breakDuration);
+        if (cloudData.completedPomodoros !== undefined) setCompletedPomodoros(cloudData.completedPomodoros);
+        
+        // 同期コードの固定
+        setSyncCode(targetCode);
+        localStorage.setItem("forgetting_curve_sync_code", targetCode);
+        
+        showNotification(`🔄 同期コード「${targetCode}」のデータを完全にロードしました！`);
+        setShowSyncModal(false);
+        setInputSyncCode("");
+      } else {
+        setSyncError("入力された同期コードのデータがクラウド上に見つかりません。");
+      }
+      setIsSyncing(false);
+    } catch (err) {
+      console.error("同期コード復元エラー:", err);
+      setSyncError("クラウド同期中にエラーが発生しました。接続状況を確認してください。");
+      setIsSyncing(false);
+    }
+  };
+
+  // 同期コードをクリップボードにコピー
+  const handleCopyCode = () => {
+    const dummy = document.createElement("textarea");
+    document.body.appendChild(dummy);
+    dummy.value = syncCode;
+    dummy.select();
+    document.execCommand("copy");
+    document.body.removeChild(dummy);
+    showNotification("📋 同期コードをコピーしました！メモ帳等に保存してください。");
+  };
+
+  // --- 直接入力用の変更ハンドラ (バリデーション付き) ---
+  const handleWorkDurationChange = (e) => {
+    const val = e.target.value;
+    if (val === "") {
+      setWorkDuration("");
+      return;
+    }
+    const num = parseInt(val, 10);
+    if (!isNaN(num)) {
+      const fixedVal = Math.max(1, Math.min(180, num));
+      setWorkDuration(fixedVal);
+      performDoubleSave(items, fixedVal, breakDuration, completedPomodoros);
+    }
+  };
+
+  const handleWorkDurationBlur = () => {
+    if (workDuration === "" || workDuration < 1) {
+      setWorkDuration(25);
+      performDoubleSave(items, 25, breakDuration, completedPomodoros);
+    }
+  };
+
+  const handleBreakDurationChange = (e) => {
+    const val = e.target.value;
+    if (val === "") {
+      setBreakDuration("");
+      return;
+    }
+    const num = parseInt(val, 10);
+    if (!isNaN(num)) {
+      const fixedVal = Math.max(1, Math.min(60, num));
+      setBreakDuration(fixedVal);
+      performDoubleSave(items, workDuration, fixedVal, completedPomodoros);
+    }
+  };
+
+  const handleBreakDurationBlur = () => {
+    if (breakDuration === "" || breakDuration < 1) {
+      setBreakDuration(5);
+      performDoubleSave(items, workDuration, 5, completedPomodoros);
+    }
+  };
+
+  // --- 記憶計算ロジック (SuperMemo-2 アルゴリズムの応用) ---
+  const handleReview = (id, rating) => {
+    const targetItem = items.find(item => item.id === id);
+    if (targetItem && isReviewedToday(targetItem)) return;
+
+    const updated = items.map(item => {
+      if (item.id !== id) return item;
+
+      let { repetitions, interval, easeFactor } = item;
+      const quality = rating; 
+      easeFactor = easeFactor + (0.1 - (5 - quality) * (0.08 + (5 - quality) * 0.02));
+      if (easeFactor < 1.3) easeFactor = 1.3;
+
+      if (quality === 1) {
+        repetitions = 0;
+        interval = 1; 
+      } else {
+        if (repetitions === 0) {
+          interval = 1; 
+        } else if (repetitions === 1) {
+          interval = 3; 
+        } else {
+          interval = Math.round(interval * easeFactor);
+        }
+        repetitions += 1;
+      }
+
+      const nextDate = new Date();
+      nextDate.setDate(nextDate.getDate() + interval);
+
+      return {
+        ...item,
+        repetitions,
+        interval,
+        easeFactor,
+        lastReviewed: new Date().toISOString(),
+        nextReviewDate: nextDate.toISOString()
+      };
+    });
+
+    setItems(updated);
+    performDoubleSave(updated); // 二重即時保存
+  };
+
+  // --- 今日すでに復習したかの判定ロジック ---
+  const isReviewedToday = (item) => {
+    if (!item.lastReviewed) return false;
+    const lastDate = new Date(item.lastReviewed);
+    const today = new Date();
+    return (
+      lastDate.getFullYear() === today.getFullYear() &&
+      lastDate.getMonth() === today.getMonth() &&
+      lastDate.getDate() === today.getDate()
+    );
+  };
+
+  // --- 勉強の追加 ---
+  const handleAddItem = (e) => {
+    e.preventDefault();
+    if (!title.trim()) return;
+
+    const finalSubject = subject === "その他" && customSubject.trim() ? customSubject : subject;
+
+    const newItem = {
+      id: Date.now().toString(),
+      title: title.trim(),
+      subject: finalSubject,
+      repetitions: 0,
+      interval: 1, 
+      easeFactor: 2.5,
+      lastReviewed: null,
+      nextReviewDate: new Date().toISOString() 
+    };
+
+    const updated = [newItem, ...items];
+    setItems(updated);
+    performDoubleSave(updated); // 二重即時保存
+
+    setTitle("");
+    setCustomSubject("");
+  };
+
+  // --- 勉強の削除（安全なカスタムダイアログ用） ---
+  const triggerDelete = (id) => {
+    setDeleteTargetId(id); 
+  };
+
+  const confirmDelete = () => {
+    if (deleteTargetId) {
+      const updated = items.filter(item => item.id !== deleteTargetId);
+      setItems(updated);
+      performDoubleSave(updated); // 二重即時保存
+      setDeleteTargetId(null);
+    }
+  };
+
+  // --- 日付の比較・状況レベルの判定 ---
+  const getReviewStatus = (item) => {
+    if (isReviewedToday(item)) {
+      return { level: "安定", color: "bg-emerald-500 text-white", label: "今日完了！", text: "完了済み", badge: "bg-emerald-50 text-emerald-700 border-emerald-200" };
+    }
+
+    const nextDate = new Date(item.nextReviewDate);
+    const today = new Date();
+    
+    const d1 = new Date(today.getFullYear(), today.getMonth(), today.getDate());
+    const d2 = new Date(nextDate.getFullYear(), nextDate.getMonth(), nextDate.getDate());
+    const diffTime = d2 - d1;
+    const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
+
+    if (diffDays <= 0) {
+      return { level: "危険", color: "bg-rose-500 text-white", label: "今日復習！", text: "今日", badge: "bg-rose-50 text-rose-700 border-rose-200" };
+    } else if (diffDays === 1) {
+      return { level: "注意", color: "bg-amber-500 text-white", label: "明日復習", text: "明日", badge: "bg-amber-50 text-amber-700 border-amber-200" };
+    } else {
+      return { level: "安定", color: "bg-emerald-500 text-white", label: `${diffDays}日後`, text: `${diffDays}日後`, badge: "bg-emerald-50 text-emerald-700 border-emerald-200" };
+    }
+  };
+
+  // --- フィルター処理 ---
+  const filteredItems = items.filter(item => {
+    const status = getReviewStatus(item);
+    if (activeTab === "today") {
+      return status.level === "危険";
+    }
+    if (activeTab === "stable") {
+      return status.level === "安定";
+    }
+    return true; 
+  });
+
+  // 統計データ
+  const dangerCount = items.filter(item => getReviewStatus(item).level === "危険").length;
+  const warningCount = items.filter(item => getReviewStatus(item).level === "注意").length;
+  const stableCount = items.filter(item => getReviewStatus(item).level === "安定").length;
+  const averageRetention = items.length > 0 
+    ? Math.round(((stableCount * 100) + (warningCount * 60) + (dangerCount * 20)) / items.length) 
+    : 100;
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-800 font-sans pb-12 relative select-none">
+      
+      {/* モバイル表示時の滑らかさとタップ最適化CSS */}
+      <style>{`
+        button, a, input, select {
+          -webkit-tap-highlight-color: transparent;
+        }
+        input[type="number"]::-webkit-outer-spin-button,
+        input[type="number"]::-webkit-inner-spin-button {
+          -webkit-appearance: none;
+          margin: 0;
+        }
+        input[type="number"] {
+          -moz-appearance: textfield;
+        }
+      `}</style>
+
+      {/* アプリ内カスタムトースト通知 */}
+      {notification && (
+        <div className="fixed top-20 left-1/2 -translate-x-1/2 z-50 bg-slate-900/95 text-white py-3.5 px-6 rounded-2xl shadow-xl border border-slate-700 flex items-center gap-3 animate-fadeIn max-w-sm w-[90%]">
+          <span className="text-sm font-medium flex-1">{notification}</span>
+          <button onClick={() => setNotification(null)} className="p-1 hover:bg-white/10 rounded-lg">
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
+      {/* ヘッダー */}
+      <header className="bg-gradient-to-r from-blue-600 to-indigo-600 text-white py-6 px-4 shadow-md sticky top-0 z-10">
+        <div className="max-w-4xl mx-auto flex items-center justify-between">
+          <div className="flex items-center gap-2">
+            <Sparkles className="h-6 w-6 text-yellow-300 fill-yellow-300" />
+            <h1 className="text-xl md:text-2xl font-bold tracking-tight">脳科学 勉強管理アプリ</h1>
+          </div>
+          <div className="flex items-center gap-2">
+            {/* 同期コードコントロール */}
+            <button 
+              onClick={() => {
+                setShowSyncModal(true);
+                setSyncError("");
+              }}
+              className="flex items-center gap-1.5 text-[11px] font-bold bg-white/10 hover:bg-white/20 px-3 py-1.5 rounded-full border border-white/10 transition animate-fadeIn"
+            >
+              <Key className="h-3.5 w-3.5 text-yellow-300" />
+              <span>同期キー: {syncCode}</span>
+            </button>
+
+            {/* クラウドリアルタイム同期ステータスランプ */}
+            <div className="flex items-center p-1.5 rounded-full bg-white/10 border border-white/5">
+              {!user ? (
+                // 認証準備中
+                <CloudLightning className="h-4 w-4 text-amber-300 animate-pulse" />
+              ) : isSyncing ? (
+                // 同期中
+                <CloudLightning className="h-4 w-4 text-yellow-300 animate-bounce" />
+              ) : (
+                // 同期完了
+                <Cloud className="h-4 w-4 text-emerald-300" />
+              )}
+            </div>
+
+            <button 
+              onClick={() => setShowGuide(true)}
+              className="flex items-center p-1.5 bg-white/10 hover:bg-white/20 transition rounded-full"
+              title="使い方ガイド"
+            >
+              <HelpCircle className="h-4 w-4 text-white" />
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* スマホ用アプリインストールガイド */}
+      {showInstallGuide && (
+        <div className="max-w-4xl mx-auto px-4 mt-4 animate-fadeIn">
+          <div className="bg-gradient-to-r from-indigo-900 to-slate-950 text-white p-4 rounded-2xl shadow-sm border border-indigo-500/30 relative overflow-hidden">
+            <button 
+              onClick={dismissInstallGuide}
+              className="absolute top-2 right-2 p-1.5 text-slate-400 hover:text-white hover:bg-white/10 rounded-xl transition"
+              title="閉じる"
+            >
+              <X className="h-4 w-4" />
+            </button>
+            <div className="flex items-start gap-3 pr-6">
+              <div className="p-2.5 bg-indigo-500/20 rounded-xl text-indigo-400 shrink-0">
+                <Smartphone className="h-5 w-5" />
+              </div>
+              <div className="space-y-1.5">
+                <h4 className="text-xs font-bold text-indigo-300 flex items-center gap-1.5">
+                  <span>📱 スマホのホーム画面にアプリ化しよう！</span>
+                </h4>
+                <p className="text-xs text-slate-300 leading-relaxed">
+                  ホーム画面に追加すると、Webブラウザの枠やアドレスバーが消え、全画面の「スマホアプリ」としていつでも1秒で起動できます。
+                </p>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-1 text-[11px] text-slate-400">
+                  <div className="flex items-center gap-1.5 bg-white/5 p-2 rounded-lg">
+                    <span className="font-bold text-white bg-blue-600 px-1.5 py-0.5 rounded-md">iOS</span>
+                    <span>Safariの下部 <Share className="h-3 w-3 inline" /> ➡ 「ホーム画面に追加」</span>
+                  </div>
+                  <div className="flex items-center gap-1.5 bg-white/5 p-2 rounded-lg">
+                    <span className="font-bold text-white bg-green-600 px-1.5 py-0.5 rounded-md">Android</span>
+                    <span>Chromeの右上メニュー ➡ 「アプリをインストール」</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <main className="max-w-4xl mx-auto px-4 mt-6 grid grid-cols-1 lg:grid-cols-3 gap-6">
+        
+        {/* 左側：ダッシュボード・タイマー・新規登録 */}
+        <div className="lg:col-span-1 space-y-6">
+          
+          {/* ポモドーロタイマーカード */}
+          <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5">
+            <div className="flex items-center justify-between mb-3 border-b border-slate-100 pb-2">
+              <h2 className="font-bold flex items-center gap-2 text-slate-700">
+                <Clock className="h-5 w-5 text-red-500 animate-pulse" />
+                <span>ポモドーロ学習タイマー</span>
+              </h2>
+              <span className="text-xs bg-red-50 text-red-600 font-bold px-2 py-0.5 rounded-full">
+                {timerMode === "work" ? "集中タイム" : "休憩タイム"}
+              </span>
+            </div>
+
+            {/* タイマー表示 */}
+            <div className="text-center py-4">
+              <div className="text-5xl font-mono font-bold text-slate-800 tracking-wider">
+                {String(timerMinutes).padStart(2, "0")}:{String(timerSeconds).padStart(2, "0")}
+              </div>
+              <p className="text-xs text-slate-400 mt-1">
+                {timerMode === "work" ? "集中してインプット・アウトプット！" : "しっかり休んで脳をリセット！"}
+              </p>
+
+              {/* タイマー時間編集コントローラー (停止中のみ操作可能) */}
+              {!isTimerRunning && (
+                <div className="mt-4 p-2 bg-slate-50 rounded-xl border border-slate-100">
+                  <p className="text-[11px] font-semibold text-slate-400 mb-1.5">タイマー時間の編集 (分)</p>
+                  <div className="flex items-center justify-center gap-6">
+                    {/* 集中時間設定 */}
+                    <div className="flex flex-col items-center">
+                      <span className="text-[10px] text-slate-500">集中</span>
+                      <div className="flex items-center gap-1 mt-0.5">
+                        <button 
+                          type="button"
+                          onClick={() => {
+                            const fixedVal = Math.max(1, (Number(workDuration) || 0) - 1);
+                            setWorkDuration(fixedVal);
+                            performDoubleSave(items, fixedVal, breakDuration, completedPomodoros);
+                          }}
+                          className="w-6 h-6 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 font-bold text-xs flex items-center justify-center transition select-none"
+                        >
+                          -
+                        </button>
+                        
+                        <input 
+                          type="number"
+                          value={workDuration}
+                          onChange={handleWorkDurationChange}
+                          onBlur={handleWorkDurationBlur}
+                          className="w-11 text-center font-bold font-mono text-slate-700 bg-white border border-slate-200 rounded-md focus:outline-none focus:ring-1 focus:ring-blue-500 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none text-base py-0.5"
+                          min="1"
+                          max="180"
+                        />
+
+                        <button 
+                          type="button"
+                          onClick={() => {
+                            const fixedVal = Math.min(180, (Number(workDuration) || 0) + 1);
+                            setWorkDuration(fixedVal);
+                            performDoubleSave(items, fixedVal, breakDuration, completedPomodoros);
+                          }}
+                          className="w-6 h-6 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 font-bold text-xs flex items-center justify-center transition select-none"
+                        >
+                          +
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="h-8 w-px bg-slate-200" />
+
+                    {/* 休憩時間設定 */}
+                    <div className="flex flex-col items-center">
+                      <span className="text-[10px] text-slate-500">休憩</span>
+                      <div className="flex items-center gap-1 mt-0.5">
+                        <button 
+                          type="button"
+                          onClick={() => {
+                            const fixedVal = Math.max(1, (Number(breakDuration) || 0) - 1);
+                            setBreakDuration(fixedVal);
+                            performDoubleSave(items, workDuration, fixedVal, completedPomodoros);
+                          }}
+                          className="w-6 h-6 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 font-bold text-xs flex items-center justify-center transition select-none"
+                        >
+                          -
+                        </button>
+
+                        <input 
+                          type="number"
+                          value={breakDuration}
+                          onChange={handleBreakDurationChange}
+                          onBlur={handleBreakDurationBlur}
+                          className="w-11 text-center font-bold font-mono text-slate-700 bg-white border border-slate-200 rounded-md focus:outline-none focus:ring-1 focus:ring-blue-500 [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none text-base py-0.5"
+                          min="1"
+                          max="60"
+                        />
+
+                        <button 
+                          type="button"
+                          onClick={() => {
+                            const fixedVal = Math.min(60, (Number(breakDuration) || 0) + 1);
+                            setBreakDuration(fixedVal);
+                            performDoubleSave(items, workDuration, fixedVal, completedPomodoros);
+                          }}
+                          className="w-6 h-6 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 font-bold text-xs flex items-center justify-center transition select-none"
+                        >
+                          +
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="flex justify-center gap-3">
+              <button 
+                onClick={toggleTimer}
+                className={`flex items-center gap-1.5 px-4 py-2 rounded-xl text-sm font-semibold text-white transition ${
+                  isTimerRunning ? "bg-amber-500 hover:bg-amber-600" : "bg-red-500 hover:bg-red-600"
+                }`}
+              >
+                {isTimerRunning ? (
+                  <>
+                    <Pause className="h-4 w-4" /> 一時停止
+                  </>
+                ) : (
+                  <>
+                    <Play className="h-4 w-4" /> スタート
+                  </>
+                )}
+              </button>
+              <button 
+                onClick={resetTimer}
+                className="flex items-center gap-1 px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-xl text-sm font-medium transition"
+              >
+                <RotateCcw className="h-4 w-4" /> リセット
+              </button>
+            </div>
+
+            {completedPomodoros > 0 && (
+              <div className="mt-4 pt-3 border-t border-slate-100 text-center text-xs text-slate-500 flex items-center justify-center gap-1">
+                <Award className="h-4 w-4 text-yellow-500" />
+                <span>本日の集中サイクル達成: <strong>{completedPomodoros} 回</strong></span>
+              </div>
+            )}
+          </div>
+
+          {/* 学習追加フォーム */}
+          <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5">
+            <h2 className="text-lg font-bold text-slate-800 mb-3 flex items-center gap-2">
+              <BookMarked className="h-5 w-5 text-blue-500" />
+              <span>新しい学習内容を追加</span>
+            </h2>
+
+            <form onSubmit={handleAddItem} className="space-y-4">
+              <div>
+                <label className="block text-xs font-semibold text-slate-500 mb-1">勉強した内容</label>
+                <input
+                  type="text"
+                  placeholder="例: 英単語 50語、二次関数など"
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                  className="w-full px-3.5 py-2.5 text-base rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 bg-slate-50"
+                  required
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-500 mb-1">科目カテゴリー</label>
+                <select 
+                  value={subject}
+                  onChange={(e) => setSubject(e.target.value)}
+                  className="w-full px-3.5 py-2.5 text-base rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 bg-slate-50"
+                >
+                  <option value="英語">英語 🇬🇧</option>
+                  <option value="数学">数学 📐</option>
+                  <option value="国語">国語 📚</option>
+                  <option value="理科/物理/化学">理科/物理/化学 🧪</option>
+                  <option value="社会/歴史/地理">社会/歴史/地理 🗺️</option>
+                  <option value="その他">その他 ✏️</option>
+                </select>
+              </div>
+
+              {subject === "その他" && (
+                <div className="animate-fadeIn">
+                  <label className="block text-xs font-semibold text-slate-500 mb-1">カスタム科目名</label>
+                  <input
+                    type="text"
+                    placeholder="例: プログラミング"
+                    value={customSubject}
+                    onChange={(e) => setCustomSubject(e.target.value)}
+                    className="w-full px-3.5 py-2.5 text-base rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 bg-slate-50"
+                  />
+                </div>
+              )}
+
+              <button 
+                type="submit"
+                className="w-full bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white py-3 rounded-xl font-semibold text-sm shadow-sm hover:shadow transition flex items-center justify-center gap-1.5"
+              >
+                <Plus className="h-4 w-4" />
+                <span>学習計画に追加する</span>
+              </button>
+            </form>
+          </div>
+
+          {/* 記憶状況統計 */}
+          <div className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5 text-slate-700">
+            <h3 className="font-bold text-slate-800 mb-3 text-sm">現在の脳内定着率 (推定)</h3>
+            <div className="flex items-center gap-4">
+              <div className="relative flex items-center justify-center w-16 h-16">
+                <svg className="w-full h-full transform -rotate-90">
+                  <circle cx="32" cy="32" r="28" stroke="#f1f5f9" strokeWidth="6" fill="transparent" />
+                  <circle cx="32" cy="32" r="28" stroke="#3b82f6" strokeWidth="6" fill="transparent" 
+                    strokeDasharray={175} 
+                    strokeDashoffset={175 - (175 * averageRetention) / 100} 
+                  />
+                </svg>
+                <span className="absolute text-sm font-bold">{averageRetention}%</span>
+              </div>
+              <div className="flex-1 space-y-1 text-xs">
+                <div className="flex justify-between">
+                  <span className="text-rose-500 font-semibold">復習が必要 (危険)</span>
+                  <span>{dangerCount}個</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-amber-500 font-semibold">そろそろ復習 (注意)</span>
+                  <span>{warningCount}個</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-emerald-500 font-semibold">安定記憶</span>
+                  <span>{stableCount}個</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+        </div>
+
+        {/* 右側：学習管理メインコンテンツ */}
+        <div className="lg:col-span-2 space-y-5">
+          
+          {/* フィルタータブ */}
+          <div className="bg-white p-2.5 rounded-2xl shadow-sm border border-slate-200 flex gap-2">
+            <button
+              onClick={() => setActiveTab("today")}
+              className={`flex-1 py-2 text-center rounded-xl text-sm font-semibold transition flex items-center justify-center gap-1.5 ${
+                activeTab === "today" 
+                  ? "bg-rose-500 text-white shadow-sm" 
+                  : "hover:bg-slate-100 text-slate-600"
+              }`}
+            >
+              <AlertTriangle className="h-4 w-4" />
+              <span>今日復習する ({dangerCount})</span>
+            </button>
+            <button
+              onClick={() => setActiveTab("all")}
+              className={`flex-1 py-2 text-center rounded-xl text-sm font-semibold transition flex items-center justify-center gap-1.5 ${
+                activeTab === "all" 
+                  ? "bg-blue-600 text-white shadow-sm" 
+                  : "hover:bg-slate-100 text-slate-600"
+              }`}
+            >
+              <BookOpen className="h-4 w-4" />
+              <span>すべて ({items.length})</span>
+            </button>
+            <button
+              onClick={() => setActiveTab("stable")}
+              className={`flex-1 py-2 text-center rounded-xl text-sm font-semibold transition flex items-center justify-center gap-1.5 ${
+                activeTab === "stable" 
+                  ? "bg-emerald-500 text-white shadow-sm" 
+                  : "hover:bg-slate-100 text-slate-600"
+              }`}
+            >
+              <CheckCircle className="h-4 w-4" />
+              <span>記憶安定 ({stableCount})</span>
+            </button>
+          </div>
+
+          {/* 学習リスト */}
+          <div className="space-y-4">
+            {filteredItems.length === 0 ? (
+              <div className="bg-white rounded-3xl border-2 border-dashed border-slate-200 p-12 text-center">
+                <div className="w-12 h-12 rounded-full bg-slate-100 flex items-center justify-center mx-auto mb-3">
+                  <Check className="h-6 w-6 text-slate-400" />
+                </div>
+                <h3 className="text-slate-700 font-bold mb-1">表示する勉強データはありません</h3>
+                <p className="text-slate-400 text-xs">
+                  {activeTab === "today" 
+                    ? "素晴らしい！今日の復習はすべてクリアされています！" 
+                    : "左のフォームから今日の勉強を追加してみよう。"}
+                </p>
+              </div>
+            ) : (
+              filteredItems.map((item) => {
+                const status = getReviewStatus(item);
+                const reviewedToday = isReviewedToday(item);
+
+                return (
+                  <div 
+                    key={item.id}
+                    className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5 hover:border-blue-200 hover:shadow-md transition duration-200"
+                  >
+                    {/* カード上部 */}
+                    <div className="flex items-start justify-between mb-3">
+                      <div>
+                        <span className="text-xs font-bold text-blue-600 bg-blue-50 px-2.5 py-1 rounded-lg">
+                          {item.subject}
+                        </span>
+                        <h3 className="text-base md:text-lg font-bold text-slate-800 mt-2">{item.title}</h3>
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        {/* 状況バッジ */}
+                        <span className={`text-xs font-bold px-3 py-1 rounded-full border ${status.badge}`}>
+                          {status.label}
+                        </span>
+                        {/* 削除ボタン */}
+                        <button 
+                          type="button"
+                          onClick={() => triggerDelete(item.id)}
+                          className="p-1.5 text-slate-400 hover:text-rose-500 hover:bg-rose-50 rounded-lg transition"
+                          title="削除"
+                        >
+                          <Trash2 className="h-4.5 w-4.5" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* 詳細ステータス */}
+                    <div className="grid grid-cols-2 gap-4 my-4 bg-slate-50 rounded-xl p-3 text-xs text-slate-600">
+                      <div>
+                        <p className="text-slate-400">これまでの復習回数</p>
+                        <p className="text-sm font-bold text-slate-700">{item.repetitions} 回</p>
+                      </div>
+                      <div>
+                        <p className="text-slate-400">次回の復習目安</p>
+                        <p className="text-sm font-bold text-slate-700">
+                          {reviewedToday ? "本日は復習完了！" : `${new Date(item.nextReviewDate).toLocaleDateString("ja-JP", { month: "short", day: "numeric" })} (${status.text})`}
+                        </p>
+                      </div>
+                    </div>
+
+                    {/* 理解度アクションボタン (今日未復習の場合のみ押せる) */}
+                    <div className="border-t border-slate-100 pt-4">
+                      {reviewedToday ? (
+                        <div className="bg-emerald-50 text-emerald-700 py-3 rounded-xl text-sm font-bold flex items-center justify-center gap-2 border border-emerald-100 animate-fadeIn">
+                          <CheckCircle className="h-5 w-5 text-emerald-500" />
+                          <span>今日の復習は完了しました！(また明日復習しましょう)</span>
+                        </div>
+                      ) : (
+                        <>
+                          <p className="text-xs text-slate-400 mb-2">【復習テスト後の自己評価】今回の暗記はどうでしたか？</p>
+                          <div className="grid grid-cols-3 gap-2">
+                            <button 
+                              onClick={() => handleReview(item.id, 5)}
+                              className="bg-emerald-500 hover:bg-emerald-600 active:bg-emerald-700 text-white py-2 rounded-xl text-xs font-bold shadow-sm transition flex flex-col items-center justify-center gap-0.5"
+                            >
+                              <span>簡単だった</span>
+                              <span className="text-[10px] font-normal opacity-90">次回：大幅に延長</span>
+                            </button>
+                            <button 
+                              onClick={() => handleReview(item.id, 3)}
+                              className="bg-amber-400 hover:bg-amber-500 active:bg-amber-600 text-white py-2 rounded-xl text-xs font-bold shadow-sm transition flex flex-col items-center justify-center gap-0.5"
+                            >
+                              <span>普通 (覚えた)</span>
+                              <span className="text-[10px] font-normal opacity-90">次回：少し延長</span>
+                            </button>
+                            <button 
+                              onClick={() => handleReview(item.id, 1)}
+                              className="bg-rose-500 hover:bg-rose-600 active:bg-rose-700 text-white py-2 rounded-xl text-xs font-bold shadow-sm transition flex flex-col items-center justify-center gap-0.5"
+                            >
+                              <span>忘れてた...</span>
+                              <span className="text-[10px] font-normal opacity-90">次回：明日再トライ</span>
+                            </button>
+                          </div>
+                        </>
+                      )}
+                    </div>
+
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          {/* 学習に役立つ科学的コツ */}
+          <div className="bg-gradient-to-br from-indigo-50 to-blue-50 border border-blue-100 rounded-2xl p-5">
+            <h3 className="font-bold text-indigo-900 text-sm mb-2 flex items-center gap-1.5">
+              <Sparkles className="h-4 w-4 text-indigo-600 fill-indigo-600" />
+              <span>科学的に証明された復習のコツ</span>
+            </h3>
+            <p className="text-xs text-indigo-950 leading-relaxed">
+              エビングハウスの忘却曲線によると、人間は学んだ直後から急激に忘れてしまいますが、適切なタイミングで「思い出す努力」を繰り返すことで、記憶を一生モノの「長期記憶」に変えることができます。このアプリのスケジュール判定に従うだけで、最も少ない努力で最大の記憶定着を狙えます！
+            </p>
+          </div>
+
+        </div>
+      </main>
+
+      {/* クラウドデータ同期・復元モーダル */}
+      {showSyncModal && (
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 z-50">
+          <div className="bg-white rounded-2xl max-w-md w-full p-6 shadow-2xl animate-scaleUp">
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="text-lg font-bold text-slate-800 flex items-center gap-2">
+                <RefreshCw className="h-5 w-5 text-blue-600" />
+                <span>データ同期・復元システム</span>
+              </h3>
+              <button 
+                onClick={() => {
+                  setShowSyncModal(false);
+                  setInputSyncCode("");
+                  setSyncError("");
+                }} 
+                className="p-1 hover:bg-slate-100 rounded-lg text-slate-400"
+              >
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+
+            <div className="space-y-4">
+              {/* あなたの現在のコード表示 */}
+              <div className="bg-slate-50 p-4 rounded-xl border border-slate-200">
+                <p className="text-xs font-semibold text-slate-500 mb-1">現在のクラウド同期コード</p>
+                <div className="flex items-center justify-between">
+                  <span className="text-2xl font-mono font-black text-slate-800 tracking-wider">
+                    {syncCode}
+                  </span>
+                  <button 
+                    onClick={handleCopyCode}
+                    className="flex items-center gap-1 bg-white hover:bg-slate-100 text-xs font-semibold text-blue-600 px-3 py-1.5 rounded-lg border border-slate-200 transition"
+                  >
+                    <Copy className="h-3.5 w-3.5" />
+                    <span>コピー</span>
+                  </button>
+                </div>
+                <p className="text-[10px] text-slate-400 mt-2 leading-relaxed">
+                  ⚠️ タスクキルや機種変更でデータが初期化された場合でも、上記の「同期コード」を入力すればいつでも勉強データを呼び戻せます。どこかに控えておいてください。
+                </p>
+              </div>
+
+              <div className="h-px bg-slate-200" />
+
+              {/* 他のデータをインポート */}
+              <form onSubmit={handleImportSyncCode} className="space-y-2.5">
+                <p className="text-xs font-semibold text-slate-600">同期コードからデータをロードする</p>
+                <div className="flex gap-2">
+                  <input 
+                    type="text"
+                    maxLength={6}
+                    placeholder="例: A7B9X2"
+                    value={inputSyncCode}
+                    onChange={(e) => setInputSyncCode(e.target.value.toUpperCase())}
+                    className="flex-1 px-3 py-2 text-base font-mono uppercase tracking-wider text-center border border-slate-200 rounded-xl focus:outline-none focus:ring-2 focus:ring-blue-500/20 bg-slate-50"
+                  />
+                  <button 
+                    type="submit"
+                    className="bg-blue-600 hover:bg-blue-700 text-white font-semibold px-4 py-2 rounded-xl text-sm transition"
+                  >
+                    ロード
+                  </button>
+                </div>
+                {syncError && (
+                  <p className="text-xs text-rose-600 font-medium animate-fadeIn">{syncError}</p>
+                )}
+              </form>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* カスタム削除確認モーダル */}
+      {deleteTargetId !== null && (
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 z-50">
+          <div className="bg-white rounded-2xl max-w-sm w-full p-6 shadow-2xl animate-scaleUp">
+            <h3 className="text-lg font-bold text-slate-800 mb-2">データの削除確認</h3>
+            <p className="text-sm text-slate-500 mb-6">
+              この学習記録データを削除してもよろしいですか？一度削除すると復元できません。
+            </p>
+            <div className="flex gap-3 justify-end">
+              <button 
+                onClick={() => setDeleteTargetId(null)}
+                className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-600 font-semibold rounded-xl text-sm transition"
+              >
+                キャンセル
+              </button>
+              <button 
+                onClick={confirmDelete}
+                className="px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white font-semibold rounded-xl text-sm shadow-sm transition"
+              >
+                本当に削除する
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 使い方ガイドモーダル */}
+      {showGuide && (
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 z-50">
+          <div className="bg-white rounded-3xl max-w-lg w-full p-6 shadow-2xl relative animate-scaleUp">
+            <h3 className="text-xl font-bold text-slate-800 mb-3 flex items-center gap-2">
+              <Sparkles className="text-yellow-500 fill-yellow-500 h-6 w-6" />
+              <span>アプリの使い方＆アドバイス</span>
+            </h3>
+            
+            <div className="space-y-3.5 text-sm text-slate-600 max-h-[70vh] overflow-y-auto pr-1">
+              <div className="bg-blue-50 p-3 rounded-xl border border-blue-100">
+                <p className="font-bold text-blue-800 text-xs uppercase tracking-wider mb-1">① 勉強したらすぐ登録</p>
+                <p className="text-xs text-blue-950">
+                  英語、数学、物理など、今日勉強したトピックを左 of フォームから追加しましょう！最初は「危険（今日復習）」のタブに登録されます。
+                </p>
+              </div>
+
+              <div className="bg-amber-50 p-3 rounded-xl border border-amber-100">
+                <p className="font-bold text-amber-800 text-xs uppercase tracking-wider mb-1">② 毎日チェック＆復習テスト</p>
+                <p className="text-xs text-amber-950">
+                  「今日復習する」のタブにある項目を、ノートや単語帳で見直したり、ミニテストを自分で実施してみましょう。
+                </p>
+              </div>
+
+              <div className="bg-emerald-50 p-3 rounded-xl border border-emerald-100">
+                <p className="font-bold text-emerald-800 text-xs uppercase tracking-wider mb-1">③ 記憶の簡単さで判定</p>
+                <p className="text-xs text-emerald-950">
+                  復習テストが終わったら「簡単・普通・難しい」を選択します。「簡単」を押すほど、脳が覚えていると判断して次回の復習日がどんどん遠く（3日後 ➡ 7日後 ➡ 18日後...）に自動セットされます。
+                </p>
+              </div>
+
+              <div className="bg-red-50 p-3 rounded-xl border border-red-100">
+                <p className="font-bold text-red-800 text-xs uppercase tracking-wider mb-1">④ ポモドーロタイマーを併用する</p>
+                <p className="text-xs text-red-950">
+                  「25分集中して、5分休憩する」を繰り返すことで、勉強の集中力が格段にアップします。タイマーをONにしてから復習を開始するのがおすすめです。
+                </p>
+              </div>
+            </div>
+
+            <button 
+              onClick={() => setShowGuide(false)}
+              className="mt-6 w-full bg-slate-800 hover:bg-slate-900 text-white font-semibold py-2.5 rounded-xl transition text-sm"
+            >
+              ガイドを閉じて始める
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
